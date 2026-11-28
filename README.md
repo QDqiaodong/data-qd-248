@@ -15,6 +15,65 @@ python3 demo.py
 
 可核对：正常事件在 ops 有 cluster、在 usage 无 cluster，两边都无 token；第二次缺 cluster 只阻止 ops 落盘。
 
+## 有限额的本地归档缓冲（RetainedDestination）
+
+`RetainedDestination(name, path, fields, *, readers, max_bytes, preview_bytes)` 与普通 `Destination` 一起传给 `Relay`，把投影后的事件保存在独占空目录 `path` 内。写入按投影行（紧凑 ASCII JSON 加一个 LF）计量 `max_bytes`，单条超过 64 KiB 返回 `record_too_large`；同时最多保留 8192 条。每个归档器独立用 `read_archive(reader, limit)`（`limit` 1–64）从自己的确认位点之后拉取，`ack(reader, seq)` 确认连续前缀。**一条记录被所有 `readers` 确认后才退出可归档日志并立刻归还写入额度**；写不进时返回 `retention_full`（不占序号、不挤掉未确认记录），I/O 失败返回 `sink_error`，两者都不影响同一 `Relay` 的其他目的地。`DurableRelay` 直接写目标文件，构造时遇到这种新目的地直接抛 `ValueError`。
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from event_relay import (Delivery, Destination, Field, HistoryGap,
+                         PreviewLimit, Relay, RetainedDestination)
+
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    archive = RetainedDestination(
+        "archive", root / "archive", [Field(("kind",), "kind", True)],
+        readers=("cold", "warm"), max_bytes=64 * 1024, preview_bytes=64 * 1024)
+    mirror = Destination("mirror", root / "mirror.jsonl",
+                         [Field(("kind",), "kind", True)])
+    relay = Relay([archive, mirror])
+
+    def write(event):
+        result = relay.emit(event)
+        # retention_full / sink_error 都没有占用序号：归档器确认、腾出额度后，
+        # 用同一个事件原样重试即可；其他目的地（这里是 mirror）照常收到事件。
+        if result[0].status in ("retention_full", "sink_error"):
+            result = relay.emit(event)
+        assert result[0].status == "written"
+        return result
+
+    write({"kind": "evt-1"})
+    write({"kind": "evt-2"})
+    for reader in ("cold", "warm"):
+        for seq, payload in archive.read_archive(reader, 64):
+            archive.ack(reader, seq)   # 只能确认本归档器实际拉到过的序号
+
+    # 值班排障：固定打开时刻的一页，后续写入与确认都不会改变它。
+    page = archive.open_preview(0, max_bytes=4096)
+    try:
+        for seq, payload in page:      # (seq, payload)，payload 是投影后的字典
+            ...
+    finally:
+        page.close()                   # 读完或不再需要时立即归还预览额度
+
+    # 起点已经被归档确认挤出日志时，从 first_available 继续而不是从头重试。
+    try:
+        archive.open_preview(0, max_bytes=4096)
+    except HistoryGap as gap:
+        page = archive.open_preview(gap.first_available - 1, max_bytes=4096)
+        page.close()
+    except PreviewLimit:
+        pass   # 已打开两页或预览字节额度不足：先关闭旧预览再请求
+```
+
+要点：
+
+- **何时重试写入**：`retention_full` 表示按当前共同确认位置装不下，等任一归档器确认并腾出空间后重试同一事件；`sink_error` 是本地 I/O 失败，记录从未取得序号、读者也看不到它，稍后重试即可。两种失败都不会拦住同一 `Relay` 里的普通目的地。
+- **怎样从历史缺口继续**：`open_preview(after, ...)` 的 `after` 不能超过最后一个已接收序号；若 `after + 1` 已退出可归档日志，抛 `HistoryGap`，其 `first_available` 就是当前最早可读序号（日志为空时等于下一条将分配的序号）。用 `after = first_available - 1` 重新打开即可，不要盲目从 0 重试。
+- **何时关闭预览**：预览在打开时把整页复制到目录内的私有暂存文件，按请求的 `max_bytes` 占用 `preview_bytes` 总额度（最多同时两页）；已经打开的页看不到后续写入，也不会被归档确认缩短。迭代结束不等于释放额度——读完或排查结束应显式 `close()`（可重复调用，也支持 `with`），关闭最后一页后目录占用立刻缩减。额度或个数不足、或第一条可见记录就放不进这一页时抛 `PreviewLimit`；`HistoryGap` 与 `PreviewLimit` 都是 `ValueError`，失败不占任何额度。
+- **目录与序号**：日志按约 4 MiB 分段放在 `path/log`，预览暂存放在 `path/staging`；共同确认点之后的整段直接删除，跨越确认点的段把存活前缀压缩回段首。普通文件长度之和始终不超过 `max_bytes + 当前预览额度 + 8 MiB`。序号、各归档器进度和预览都只在本次实例内有效，构造时要求目录为空、使用期间由该实例独占。
+
 ## 可恢复投递（DurableRelay）
 
 `DurableRelay(state_path, destinations, *, max_pending=256)` 在本地 JSON 状态库中为每个事件登记**逐目标义务**：`submit(event_id, event)` 先落状态、后碰目标文件，`drain(destination_name, limit=None)` 只推进指定目标并严格按提交顺序追加 `{"event_id": ..., "payload": ...}` 行（payload 仅含该目标 `Field` 选中的字段）。目标文件追加与状态确认之间任意时刻退出都安全：重开时自动区分未写、尾部不完整（只清理能归属到本 relay 的残行）与已写未确认（不重复追加）；无法归属的损坏直接抛 `StateStoreError`，绝不静默截断。

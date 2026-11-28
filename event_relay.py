@@ -98,6 +98,474 @@ class Relay:
         return tuple(destination.deliver(event) for destination in self.destinations)
 
 
+# ---------------------------------------------------------------------------
+# Retained destination: a local archival buffer whose records are freed only
+# after every configured archiver has acknowledged them, plus frozen
+# point-in-time preview pages for interactive troubleshooting.
+# ---------------------------------------------------------------------------
+
+_MAX_RETENTION_BYTES = 256 * 1024 * 1024
+_MAX_RETAINED_RECORDS = 8192
+_MAX_OPEN_PREVIEWS = 2
+# Log segments rotate at this size; the one segment straddling the eviction
+# watermark is the only file that can hold dead prefix bytes, so on-disk waste
+# stays inside the 8 MiB management allowance.
+_SEGMENT_TARGET_BYTES = 4 * 1024 * 1024
+_READER_NAME_RE = re.compile(r"^[\x21-\x7e]{1,128}\Z")
+
+
+class HistoryGap(ValueError):
+    """A preview asked for a start that has already left the retained log."""
+
+    def __init__(self, first_available):
+        super().__init__(f"retained history begins at sequence {first_available}")
+        self.first_available = first_available
+
+
+class PreviewLimit(ValueError):
+    """A preview cannot open: too many open pages or not enough byte budget."""
+
+
+class _Segment:
+    __slots__ = ("path", "first_seq", "last_seq", "size", "handle")
+
+    def __init__(self, path, first_seq):
+        self.path = path
+        self.first_seq = first_seq
+        self.last_seq = first_seq - 1
+        self.size = 0
+        self.handle = None
+
+
+class _RetainedPreview:
+    """Iterable over a frozen preview page staged in its own private file."""
+
+    def __init__(self, destination, staging_path, budget, entries):
+        self._destination = destination
+        self._path = staging_path
+        self.budget = budget
+        # ``(seq, line_length)`` pairs, copied at open() time so later writes,
+        # evictions and acknowledgements can never alter the page.
+        self._entries = entries
+        self._index = 0
+        self._closed = False
+        self._handle = None
+
+    def __iter__(self):
+        # Re-iteration replays the same frozen page while it stays open.
+        self._index = 0
+        if self._handle is not None:
+            try:
+                self._handle.close()
+            except OSError:
+                pass
+            self._handle = None
+        return self
+
+    def __next__(self):
+        if self._closed or self._index >= len(self._entries):
+            raise StopIteration
+        if self._handle is None:
+            self._handle = open(self._path, "rb", buffering=8192)
+        seq, length = self._entries[self._index]
+        line = self._handle.read(length)
+        if len(line) != length:  # staging is instance-private: damage is fatal
+            self.close()
+            raise EOFError("retained preview staging is truncated")
+        self._index += 1
+        # Freshly parsed per read: callers may freely mutate the returned dict.
+        return seq, json.loads(line.decode("ascii"))
+
+    def close(self):
+        """Release the preview byte budget; safe to call more than once."""
+        if self._closed:
+            return
+        self._closed = True
+        if self._handle is not None:
+            try:
+                self._handle.close()
+            finally:
+                self._handle = None
+        self._destination._release_preview(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+
+class RetainedDestination(Destination):
+    """A local archival buffer destination with per-reader acknowledgement.
+
+    Projected events are stored in the exclusive directory ``path`` as one
+    compact ASCII JSON line plus LF each, in size-rotated ``log`` segments.
+    A record leaves the archivable log only once every reader configured in
+    ``readers`` has acknowledged it; eviction immediately returns its bytes to
+    the write budget.  ``open_preview`` copies its frozen page into a private
+    ``staging`` file, so open previews remain fully readable even after the
+    underlying records have been evicted and their space reused.
+
+    All state is in-memory and instance-local: sequence numbers, archive
+    progress and previews are meaningful only for this instance.
+    """
+
+    def __init__(self, name, path, fields, *, readers, max_bytes, preview_bytes):
+        super().__init__(name, path, fields)
+        reader_names = tuple(readers) if not isinstance(readers, str) else None
+        if reader_names is None or not 1 <= len(reader_names) <= 8 \
+                or any(not isinstance(r, str) or not _READER_NAME_RE.match(r)
+                       for r in reader_names) \
+                or len(set(reader_names)) != len(reader_names):
+            raise ValueError(
+                "readers must be 1-8 distinct names of 1-128 non-space "
+                "visible ASCII characters")
+        if not isinstance(max_bytes, int) or isinstance(max_bytes, bool) \
+                or not 1 <= max_bytes <= _MAX_RETENTION_BYTES:
+            raise ValueError("max_bytes must be an integer from 1 byte to 256 MiB")
+        if not isinstance(preview_bytes, int) or isinstance(preview_bytes, bool) \
+                or not 0 <= preview_bytes <= _MAX_RETENTION_BYTES:
+            raise ValueError("preview_bytes must be an integer from 0 to 256 MiB")
+        self.readers = reader_names
+        self.max_bytes = max_bytes
+        self.preview_bytes = preview_bytes
+
+        # Every instance starts from an exclusive empty directory.
+        try:
+            self.path.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ValueError(
+                f"cannot create retained destination directory: {exc}") from exc
+        if not self.path.is_dir() or any(self.path.iterdir()):
+            raise ValueError(
+                "retained destination path must be an empty directory")
+        self._log_dir = self.path / "log"
+        self._staging_dir = self.path / "staging"
+        self._log_dir.mkdir()
+        self._staging_dir.mkdir()
+
+        self._next_seq = 1              # next record sequence to allocate
+        self._watermark = 0             # last sequence evicted from the log
+        self._retained_bytes = 0
+        self._index = {}                # seq -> (_Segment, offset, line_length)
+        self._segments = []             # ordered _Segment objects
+        self._reader_ack = {reader: 0 for reader in reader_names}
+        self._reader_pulled = {reader: 0 for reader in reader_names}
+        self._previews = []
+        self._preview_reserved = 0
+        self._staging_counter = 0
+
+    # ------------------------------------------------------------- log writes
+    def deliver(self, event):
+        projected, failure = project_event(self, event)
+        if failure is not None:
+            return failure
+        line = (json.dumps(projected, allow_nan=False, separators=(",", ":"))
+                + "\n").encode("ascii")
+        if len(line) > _MAX_EVENT_BYTES:
+            return Delivery(self.name, "record_too_large")
+        # Capacity is measured on the projected line including the LF.
+        if len(line) > self.max_bytes - self._retained_bytes \
+                or len(self._index) >= _MAX_RETAINED_RECORDS:
+            return Delivery(self.name, "retention_full")
+        seq = self._next_seq
+        segment = self._segments[-1] if self._segments else None
+        if segment is None or segment.size >= _SEGMENT_TARGET_BYTES:
+            try:
+                segment = self._open_segment()
+            except OSError:
+                return Delivery(self.name, "sink_error")
+        offset = segment.size
+        try:
+            if segment.handle is None:
+                segment.handle = open(segment.path, "ab", buffering=0)
+            written = segment.handle.write(line)
+            if written != len(line):
+                raise OSError("short write to retained log segment")
+            segment.handle.flush()
+        except OSError:
+            # The record never got a sequence number: trim any partial tail so
+            # it can never become visible to a reader, then report sink_error.
+            self._truncate_segment(segment, offset)
+            if segment.handle is not None:
+                try:
+                    segment.handle.close()
+                except OSError:
+                    pass
+                segment.handle = None
+            return Delivery(self.name, "sink_error")
+        segment.size += len(line)
+        segment.last_seq = seq
+        self._next_seq += 1
+        self._index[seq] = (segment, offset, len(line))
+        self._retained_bytes += len(line)
+        return Delivery(self.name, "written")
+
+    def _open_segment(self):
+        segment = _Segment(
+            self._log_dir / f"seg-{self._next_seq:010d}.log", self._next_seq)
+        segment.handle = open(segment.path, "xb", buffering=0)
+        self._segments.append(segment)
+        return segment
+
+    def _truncate_segment(self, segment, valid_size):
+        try:
+            if segment.handle is not None:
+                segment.handle.flush()
+            with open(segment.path, "r+b", buffering=0) as repair:
+                repair.truncate(valid_size)
+        except OSError:
+            pass
+        segment.size = valid_size
+
+    # ------------------------------------------------------------ archivers
+    def read_archive(self, reader, limit):
+        """Return up to ``limit`` ``(seq, payload)`` rows after this reader's
+        last acknowledged position, in sequence order."""
+        if not isinstance(reader, str) or reader not in self._reader_ack:
+            raise ValueError("unknown archive reader")
+        if not isinstance(limit, int) or isinstance(limit, bool) \
+                or not 1 <= limit <= 64:
+            raise ValueError("limit must be an integer between 1 and 64")
+        start = max(self._reader_ack[reader] + 1, self._watermark + 1)
+        results = []
+        for segment, group in self._ordered_entries(start, limit):
+            with open(segment.path, "rb", buffering=8192) as source:
+                source.seek(self._index[group[0]][1])
+                for seq in group:
+                    _, _, length = self._index[seq]
+                    line = source.read(length)
+                    if len(line) != length:
+                        raise EOFError("retained log segment is truncated")
+                    results.append((seq, json.loads(line.decode("ascii"))))
+        # Only sequences actually handed back by a pull may be acknowledged.
+        if results:
+            self._reader_pulled[reader] = max(
+                self._reader_pulled[reader], results[-1][0])
+        return results
+
+    def ack(self, reader, seq):
+        """Acknowledge the continuous prefix through ``seq`` for ``reader``."""
+        if not isinstance(reader, str) or reader not in self._reader_ack:
+            raise ValueError("unknown archive reader")
+        if not isinstance(seq, int) or isinstance(seq, bool):
+            raise ValueError("ack sequence must be an integer")
+        if seq > self._next_seq - 1:
+            raise ValueError("ack sequence has never been received")
+        current = self._reader_ack[reader]
+        if seq == current:
+            return  # re-acknowledging the current position is a no-op
+        if seq < current:
+            raise ValueError("ack sequence cannot move backwards")
+        if seq > self._reader_pulled[reader]:
+            raise ValueError(
+                "can only acknowledge sequences this reader has pulled")
+        self._reader_ack[reader] = seq
+        self._evict_acked()
+
+    def _evict_acked(self):
+        common = min(self._reader_ack.values())
+        if common <= self._watermark:
+            return
+        for seq in range(self._watermark + 1, common + 1):
+            _, _, length = self._index.pop(seq)
+            self._retained_bytes -= length
+        self._watermark = common
+        # Segments hold contiguous ranges.  Segments fully below the common
+        # acknowledgement point are dead in their entirety and are removed at
+        # once; the one straddling the watermark keeps only its live suffix.
+        while self._segments and self._segments[0].last_seq <= common:
+            self._drop_segment_file(self._segments.pop(0))
+        if self._segments and self._segments[0].first_seq <= common:
+            first_live = common + 1
+            live_segment, offset, _ = self._index[first_live]
+            if live_segment is self._segments[0] and offset > 0:
+                self._compact_segment(self._segments[0], offset)
+
+    def _drop_segment_file(self, segment):
+        if segment.handle is not None:
+            try:
+                segment.handle.close()
+            except OSError:
+                pass
+            segment.handle = None
+        try:
+            segment.path.unlink()
+        except OSError:
+            pass
+
+    def _compact_segment(self, segment, live_offset):
+        """Shift the live suffix of a segment to the file start so dead prefix
+        bytes are returned immediately; index offsets are rewritten."""
+        if segment.handle is not None:
+            try:
+                segment.handle.close()
+            except OSError:
+                pass
+            segment.handle = None
+        temporary = segment.path.with_name(segment.path.name + ".compact")
+        try:
+            with open(segment.path, "rb", buffering=0) as source, \
+                    open(temporary, "xb", buffering=0) as target:
+                source.seek(live_offset)
+                moved = 0
+                while True:
+                    chunk = source.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    target.write(chunk)
+                    moved += len(chunk)
+                target.flush()
+                os.replace(temporary, segment.path)
+        except OSError:
+            # Compaction is an optimization: a failure leaves the segment
+            # readable, and the dead prefix stays within the management budget.
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+            return
+        delta = live_offset
+        segment.size -= delta
+        for seq in range(segment.first_seq, segment.last_seq + 1):
+            entry = self._index.get(seq)
+            if entry is not None and entry[0] is segment:
+                self._index[seq] = (segment, entry[1] - delta, entry[2])
+        segment.first_seq = self._watermark + 1
+
+    # -------------------------------------------------------------- previews
+    def open_preview(self, after, *, max_bytes):
+        """Open an immutable page of the longest prefix after ``after`` whose
+        encoded size fits ``max_bytes``."""
+        if not isinstance(after, int) or isinstance(after, bool) or after < 0:
+            raise ValueError("after must be a non-negative integer")
+        if after > self._next_seq - 1:
+            raise ValueError("after cannot exceed the last received sequence")
+        if not isinstance(max_bytes, int) or isinstance(max_bytes, bool) \
+                or max_bytes <= 0:
+            raise ValueError("preview max_bytes must be a positive integer")
+        start = after + 1
+        if start <= self._watermark:
+            raise HistoryGap(self._watermark + 1)
+        if len(self._previews) >= _MAX_OPEN_PREVIEWS:
+            raise PreviewLimit("at most two previews may be open at once")
+        if self._preview_reserved + max_bytes > self.preview_bytes:
+            raise PreviewLimit("not enough preview byte budget")
+        # Reserve before touching the disk; every failure path gives it back.
+        self._preview_reserved += max_bytes
+        self._staging_counter += 1
+        staging_path = self._staging_dir / \
+            f"preview-{self._staging_counter:08d}.part"
+        entries = []
+        total = 0
+        handle = None
+        full = False
+        try:
+            for segment, group in self._ordered_entries(
+                    start, _MAX_RETAINED_RECORDS):
+                with open(segment.path, "rb", buffering=8192) as source:
+                    source.seek(self._index[group[0]][1])
+                    for seq in group:
+                        _, _, length = self._index[seq]
+                        if total == 0:
+                            if length > max_bytes:
+                                raise PreviewLimit(
+                                    "the first visible record does not fit "
+                                    "the preview page")
+                        elif total + length > max_bytes:
+                            full = True
+                            break
+                        line = source.read(length)
+                        if len(line) != length:
+                            raise EOFError("retained log segment is truncated")
+                        if handle is None:
+                            handle = open(staging_path, "xb", buffering=0)
+                        handle.write(line)
+                        entries.append((seq, length))
+                        total += length
+                if full:
+                    break
+            if handle is not None:
+                handle.flush()
+                handle.close()
+                handle = None
+        except BaseException:
+            if handle is not None:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+            try:
+                staging_path.unlink()
+            except OSError:
+                pass
+            self._preview_reserved -= max_bytes
+            raise
+        preview = _RetainedPreview(self, staging_path, max_bytes, entries)
+        self._previews.append(preview)
+        return preview
+
+    def _release_preview(self, preview):
+        try:
+            self._previews.remove(preview)
+        except ValueError:
+            return
+        self._preview_reserved -= preview.budget
+        try:
+            if preview._path.exists():
+                preview._path.unlink()
+        except OSError:
+            pass
+
+    # ---------------------------------------------------------------- helpers
+    def _ordered_entries(self, start, limit):
+        """Yield ``(segment, [seq, ...])`` contiguous groups for at most
+        ``limit`` retained sequences beginning at ``start``."""
+        group = []
+        current = None
+        count = 0
+        for seq in range(start, self._next_seq):
+            if count >= limit:
+                break
+            segment = self._index[seq][0]
+            if current is not None and segment is not current:
+                yield current, group
+                group = []
+            current = segment
+            group.append(seq)
+            count += 1
+        if group:
+            yield current, group
+
+    @property
+    def first_available(self):
+        """Sequence at which a new preview may currently start."""
+        return self._watermark + 1
+
+    def disk_bytes(self):
+        """Sum of regular file lengths inside the exclusive directory."""
+        total = 0
+        for root, _dirs, files in os.walk(self.path):
+            for name in files:
+                try:
+                    total += (Path(root) / name).stat().st_size
+                except OSError:
+                    pass
+        return total
+
+    def close(self):
+        """Close all open file handles; the instance is unusable afterwards."""
+        for segment in self._segments:
+            if segment.handle is not None:
+                try:
+                    segment.handle.close()
+                except OSError:
+                    pass
+                segment.handle = None
+        for preview in list(self._previews):
+            preview.close()
+
+
 class DurableRelayError(Exception):
     """Base class for failures that are not retryable sink I/O errors."""
 
@@ -204,6 +672,11 @@ class DurableRelay:
         destinations = tuple(destinations)
         if not destinations:
             raise ValueError("at least one destination is required")
+        if any(isinstance(destination, RetainedDestination)
+               for destination in destinations):
+            raise ValueError(
+                "DurableRelay writes destination files directly and cannot "
+                "manage a RetainedDestination")
         if (len({d.name for d in destinations}) != len(destinations)
                 or len({d.path for d in destinations}) != len(destinations)):
             raise ValueError("each destination needs an independent name and file")
