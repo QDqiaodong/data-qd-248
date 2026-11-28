@@ -60,3 +60,66 @@ with TemporaryDirectory() as tmp:
 - 状态库损坏、目标文件与状态无法一致解释、目标名称/路径身份不匹配抛 `StateStoreError`（与可重试的 `sink_error` 区分）；状态库旁的 `.lock` 通过 `flock` 保证同时只有一个写者。
 - 状态库与目标文件都应放在本地文件系统；本组件不引入网络服务、守护进程或第三方依赖。
 
+## 双源封账与探测超时（correlate_windows）
+
+运行日志里探测的**发起**与**完成**来自两个独立源，可能乱序到达，重试可能复用同一关联键，采集器也可能声明一段数据丢失。`correlate_windows(windows, feed, alert_destination, coverage_destination, *, timeout, scratch_dir)` 在既有 `Destination` 契约之上实时分析这条单程事实流，向两份各自配置 `Field` 的 `Destination` 追加输出：
+
+- **超时事件**（面向值班方）：完整窗内确实未完成的发起，字段 `window_start, window_end, key, start_t, start_seq, deadline`。
+- **覆盖事件**（面向采集监控方）：每个观测窗恰好一条，字段 `window_start, window_end, status, start_gap, finish_gap`，`status` 为 `complete` / `gap` / `unsealed`。
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from event_relay import Destination, Field, correlate_windows
+
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    alerts = Destination("alerts", root / "alerts.jsonl", [
+        Field(("window_start",), "window_start", True),
+        Field(("window_end",), "window_end", True),
+        Field(("key",), "key", True),
+        Field(("start_t",), "start_t", True),
+        Field(("start_seq",), "start_seq", True),
+        Field(("deadline",), "deadline", True)])
+    coverage = Destination("coverage", root / "coverage.jsonl", [
+        Field(("window_start",), "window_start", True),
+        Field(("window_end",), "window_end", True),
+        Field(("status",), "status", True),
+        Field(("start_gap",), "start_gap", True),
+        Field(("finish_gap",), "finish_gap", True)])
+
+    feed = iter([
+        {"type": "start", "key": "probe-A", "t": 10},
+        {"type": "finish", "key": "probe-A", "t": 15},
+        {"type": "start", "key": "probe-B", "t": 20},
+        {"type": "watermark", "source": "start", "t": 100},   # 仅一源到窗尾
+        {"type": "watermark", "source": "finish", "t": 100},  # 两源到齐 → 封账
+        {"type": "start", "key": "probe-C", "t": 150},        # 窗二，EOF 前未封账
+    ])
+    results = correlate_windows([(0, 100), (100, 200)], feed, alerts, coverage,
+                                timeout=10, scratch_dir=root)
+    # 窗一 complete：probe-B 未完成 → 一条超时；probe-A 已配对。
+    # 窗二 unsealed：只有覆盖事件，绝无告警。
+```
+
+要点：
+
+- **封账**：两源水位都到达窗尾才封账。一份输入若同时封账多个窗，按窗起点顺序处理，且都在向 `feed` 取下一项之前完成两类交付（迭代器不可回退）。
+- **精确配对**：完整窗内按 `(完成时间, 到达号)` 处理完成，每次消耗 `(发起时间, 到达号)` 最小且满足 `发起时间 <= 完成时间 <= 截止时间` 的未配对发起。逆序到达、同键重试、同一时刻多次发起都各自独立；截止时刻的完成仍有效。
+- **缺口门控**：`gap` 只影响真正相交的窗（刚好相接不算）。命中任一源缺口即为 `gap` 窗：**不发任何告警**，只写覆盖事件；完整窗才尝试超时告警。
+- **`status` 语义**：封账且无缺口 `complete`，封账但有缺口 `gap`；正常 EOF 时仍未封账的为 `unsealed`，即使已报告缺口也不升级为封账。EOF 不是水位推进，也不产生告警。
+
+### 三种“异常”互不等价
+
+- **单源尚未封账**（另一个水位未到窗尾）：该窗在 EOF 时只写 `unsealed` 覆盖事件，**不告警**。这不代表采集缺失，只代表证据尚不完整。
+- **明确缺口**（`gap`）：该窗写 `gap` 覆盖事件，**不告警**，因为“未看到完成”可能只是数据丢失，不能据此断定探测超时。
+- **目标写入失败**（`sink_error`）：覆盖文件写不进去，不等于源证据不完整也不改变 `status`；反过来覆盖文件写得进去，也不能让缺口窗发出告警。两类交付分别尝试，彼此不阻断，也不因一个失败停止后续窗。
+
+因此**不能用告警数为零推断采集正常**：要结合覆盖事件区分 `complete`（真正没有超时）、`gap`（证据有缺口）与 `unsealed`（尚无完整性承诺）。
+
+其余约束：
+
+- 输入非法或违反水位承诺抛 `WindowInputError`（`ValueError` 子类），`reason` 为 `invalid_input` / `behind_watermark` / `watermark_regression`。出错项不产生输出、停止读入，**已交付的窗保持原样**（逐字节不变）。
+- 仅使用 `scratch_dir` 下的本次临时目录做磁盘暂存（`sqlite3`）：不把输入整体读入内存，不要求倒带，也不把告警积攒到 EOF。正常结束与输入错误都会清理本次暂存，绝不删除调用方文件；无需跨进程恢复。
+- 返回值按窗起点排列：`{"window_start", "coverage": Delivery, "alerts": {status: 次数}}`，`alerts` 只含本窗实际尝试的非零计数。
+

@@ -1,11 +1,15 @@
 """Project a structured event independently for each append-only destination."""
 
+import bisect
 import fcntl
 import json
 import math
 import os
 import re
+import shutil
+import sqlite3
 import tempfile
+from array import array
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -556,3 +560,398 @@ class DurableRelay:
         if destination_name not in self._obligations:
             raise ValueError(f"unknown destination {destination_name!r}")
         return sum(1 for _, done in self._obligations[destination_name] if not done)
+
+
+# ---------------------------------------------------------------------------
+# Window correlation: two-source watermark sealing, gap coverage and timeouts.
+# ---------------------------------------------------------------------------
+
+_INT32_MAX = 2**31 - 1
+_SIDES = {"start": 0, "finish": 1}
+_WINDOW_TYPES = ("start", "finish", "watermark", "gap")
+
+
+class WindowInputError(ValueError):
+    """An invalid window configuration or input record.
+
+    ``reason`` is ``invalid_input``, ``behind_watermark`` or
+    ``watermark_regression``.  No output is produced for the offending record
+    and iteration stops; results already delivered are left untouched.
+    """
+
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
+
+
+def _window_error(message, reason="invalid_input"):
+    raise WindowInputError(reason, message)
+
+
+def _normalize_windows(windows):
+    try:
+        declared = list(windows)
+    except TypeError:
+        _window_error("windows must be an iterable of (lo, hi) pairs")
+    if not 1 <= len(declared) <= 64:
+        _window_error("windows must contain 1-64 intervals")
+    normalized = []
+    previous_hi = None
+    for item in declared:
+        if not isinstance(item, (tuple, list)) or len(item) != 2:
+            _window_error("each window must be a (lo, hi) pair")
+        lo, hi = item
+        if type(lo) is not int or type(hi) is not int:
+            _window_error("window bounds must be integers")
+        if not 0 <= lo < hi <= _INT32_MAX:
+            _window_error("window bounds must be non-negative signed 32-bit integers")
+        if previous_hi is not None and lo < previous_hi:
+            _window_error("windows must be ordered and non-overlapping")
+        normalized.append((lo, hi))
+        previous_hi = hi
+    return normalized
+
+
+def _normalize_timeout(timeout):
+    if type(timeout) is not int or timeout <= 0:
+        _window_error("timeout must be a positive integer")
+    return timeout
+
+
+def _check_destinations(alert_destination, coverage_destination):
+    for destination in (alert_destination, coverage_destination):
+        if not isinstance(destination, Destination):
+            _window_error("each output must be a Destination")
+    if alert_destination.name == coverage_destination.name:
+        _window_error("alert and coverage destinations need independent names")
+    if alert_destination.path == coverage_destination.path:
+        _window_error("alert and coverage destinations need independent files")
+
+
+class _WindowCorrelation:
+    """Disk-backed staging plus the correlation state for one call."""
+
+    _BATCH = 500
+
+    def __init__(self, windows, timeout, connection, alert_destination,
+                 coverage_destination):
+        self.windows = windows
+        self.timeout = timeout
+        self.conn = connection
+        self.alert_destination = alert_destination
+        self.coverage_destination = coverage_destination
+        self._los = [lo for lo, _ in windows]
+        self._watermarks = {"start": 0, "finish": 0}
+        self._gap_flags = [[False, False] for _ in windows]  # start_gap, finish_gap
+        self._sealed = [False] * len(windows)
+        self._results = [None] * len(windows)
+        self._facts = []
+
+    # ---------------------------------------------------------------- input
+    def handle(self, seq, item):
+        if not isinstance(item, dict):
+            _window_error("each input item must be a JSON object")
+        try:
+            _encode_event(item)
+        except ValueError as exc:
+            _window_error(f"input item is not a valid bounded JSON object: {exc}")
+        kind = item.get("type")
+        if kind not in _WINDOW_TYPES or not isinstance(kind, str):
+            _window_error("unknown input item type")
+        if kind in ("start", "finish"):
+            self._fact(seq, kind, item)
+        elif kind == "watermark":
+            self._watermark(item)
+        else:
+            self._gap(item)
+
+    def _fact(self, seq, kind, item):
+        key = item.get("key")
+        if not isinstance(key, str) or not _EVENT_ID_RE.match(key):
+            _window_error("fact key must be 1-128 visible ASCII characters")
+        t = item.get("t")
+        if type(t) is not int or not 0 <= t <= _INT32_MAX:
+            _window_error("fact time must be a non-negative signed 32-bit integer")
+        if t < self._watermarks[kind]:
+            _window_error(
+                f"{kind} time {t} is behind the {kind} watermark "
+                f"{self._watermarks[kind]}", "behind_watermark")
+        index = self._window_of(t)
+        if index is None:
+            _window_error("fact time does not fall inside a declared window")
+        _, hi = self.windows[index]
+        if kind == "start" and t + self.timeout >= hi:
+            _window_error("start deadline must remain inside the same window")
+        self._facts.append((index, _SIDES[kind], key, t, seq))
+        if len(self._facts) >= self._BATCH:
+            self._flush_facts()
+
+    def _watermark(self, item):
+        source = item.get("source")
+        if not isinstance(source, str) or source not in _SIDES:
+            _window_error("watermark source must be 'start' or 'finish'")
+        t = item.get("t")
+        if type(t) is not int or not 0 <= t <= _INT32_MAX:
+            _window_error("watermark time must be a non-negative signed 32-bit integer")
+        if t < self._watermarks[source]:
+            _window_error(
+                f"{source} watermark regressed from {self._watermarks[source]} to {t}",
+                "watermark_regression")
+        self._watermarks[source] = t
+        # A watermark may have made windows ready; staged facts must be visible
+        # before the pairing that follows the seal.
+        self._flush_facts()
+
+    def _gap(self, item):
+        source = item.get("source")
+        if not isinstance(source, str) or source not in _SIDES:
+            _window_error("gap source must be 'start' or 'finish'")
+        lo = item.get("lo")
+        hi = item.get("hi")
+        if type(lo) is not int or type(hi) is not int:
+            _window_error("gap bounds must be integers")
+        if not 0 <= lo < hi <= _INT32_MAX:
+            _window_error("gap bounds must form a nonempty 32-bit interval")
+        if lo < self._watermarks[source]:
+            _window_error(
+                f"gap starting at {lo} is behind the {source} watermark "
+                f"{self._watermarks[source]}", "behind_watermark")
+        column = 0 if source == "start" else 1
+        for index, (wlo, whi) in enumerate(self.windows):
+            if lo < whi and wlo < hi:
+                self._gap_flags[index][column] = True
+
+    def _window_of(self, t):
+        index = bisect.bisect_right(self._los, t) - 1
+        if index < 0:
+            return None
+        lo, hi = self.windows[index]
+        return index if lo <= t < hi else None
+
+    # ---------------------------------------------------------------- seal
+    def seal_ready(self):
+        for index, (_, hi) in enumerate(self.windows):
+            if self._sealed[index]:
+                continue
+            if (self._watermarks["start"] >= hi
+                    and self._watermarks["finish"] >= hi):
+                self._seal(index)
+            else:
+                break
+
+    def _seal(self, index):
+        self._sealed[index] = True
+        self._flush_facts()
+        lo, hi = self.windows[index]
+        start_gap, finish_gap = self._gap_flags[index]
+        complete = not (start_gap or finish_gap)
+        if complete:
+            self._pair(index, lo, hi)
+        else:
+            # A gap window can never raise timeouts, but its staged facts are
+            # no longer needed.
+            self._delete_window(index)
+        coverage = self.coverage_destination.deliver({
+            "window_start": lo,
+            "window_end": hi,
+            "status": "complete" if complete else "gap",
+            "start_gap": start_gap,
+            "finish_gap": finish_gap,
+        })
+        alerts = {}
+        if complete:
+            alerts = self._deliver_alerts(index, lo, hi)
+        self._results[index] = {
+            "window_start": lo,
+            "coverage": coverage,
+            "alerts": alerts,
+        }
+
+    def _pair(self, index, lo, hi):
+        self._flush_facts()
+        starts = self.conn.execute(
+            "SELECT key, t, seq FROM facts WHERE win=? AND side=0 "
+            "ORDER BY key, t, seq", (index,))
+        finishes = self.conn.execute(
+            "SELECT key, t, seq FROM facts WHERE win=? AND side=1 "
+            "ORDER BY key, t, seq", (index,))
+        pending = []
+        start = starts.fetchone()
+        finish = finishes.fetchone()
+        timeout = self.timeout
+        while start is not None:
+            key = start[0]
+            start_t = array("q")
+            start_seq = array("q")
+            while start is not None and start[0] == key:
+                start_t.append(start[1])
+                start_seq.append(start[2])
+                start = starts.fetchone()
+            while finish is not None and finish[0] < key:
+                finish = finishes.fetchone()
+            head = 0
+            while finish is not None and finish[0] == key:
+                finish_t = finish[1]
+                oldest = finish_t - timeout
+                # Starts older than this finish's window can never match this
+                # or any later finish, so they are definitively unmatched.
+                while head < len(start_t) and start_t[head] < oldest:
+                    pending.append((index, start_t[head], start_seq[head], key))
+                    head += 1
+                    if len(pending) >= self._BATCH:
+                        self._flush_pending(pending)
+                if head < len(start_t) and start_t[head] <= finish_t:
+                    head += 1  # consume the smallest eligible start
+                finish = finishes.fetchone()
+            while head < len(start_t):
+                pending.append((index, start_t[head], start_seq[head], key))
+                head += 1
+                if len(pending) >= self._BATCH:
+                    self._flush_pending(pending)
+        self._flush_pending(pending)
+        starts.close()
+        finishes.close()
+        self._delete_window(index)
+
+    def _deliver_alerts(self, index, lo, hi):
+        counts = {}
+        cursor = self.conn.execute(
+            "SELECT key, t, seq FROM pending WHERE win=? ORDER BY t, seq", (index,))
+        for key, t, seq in cursor:
+            result = self.alert_destination.deliver({
+                "window_start": lo,
+                "window_end": hi,
+                "key": key,
+                "start_t": t,
+                "start_seq": seq,
+                "deadline": t + self.timeout,
+            })
+            counts[result.status] = counts.get(result.status, 0) + 1
+        cursor.close()
+        self.conn.execute("DELETE FROM pending WHERE win=?", (index,))
+        return counts
+
+    def eof(self):
+        """Normal end of input: every window still open reports ``unsealed``."""
+        for index, (lo, hi) in enumerate(self.windows):
+            if self._sealed[index]:
+                continue
+            self._sealed[index] = True
+            start_gap, finish_gap = self._gap_flags[index]
+            coverage = self.coverage_destination.deliver({
+                "window_start": lo,
+                "window_end": hi,
+                "status": "unsealed",
+                "start_gap": start_gap,
+                "finish_gap": finish_gap,
+            })
+            self._results[index] = {
+                "window_start": lo,
+                "coverage": coverage,
+                "alerts": {},
+            }
+
+    def results(self):
+        return self._results
+
+    # ------------------------------------------------------------ staging I/O
+    def _flush_facts(self):
+        if not self._facts:
+            return
+        batch = self._facts
+        self._facts = []
+        self.conn.execute("BEGIN")
+        try:
+            self.conn.executemany(
+                "INSERT INTO facts (win, side, key, t, seq) VALUES (?,?,?,?,?)",
+                batch)
+            self.conn.execute("COMMIT")
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
+
+    def _flush_pending(self, pending):
+        if not pending:
+            return
+        batch = list(pending)
+        pending.clear()
+        # A short transaction keeps each batch durable while the start/finish
+        # read cursors stay open on the same connection.
+        self.conn.execute("BEGIN")
+        try:
+            self.conn.executemany(
+                "INSERT INTO pending (win, t, seq, key) VALUES (?,?,?,?)", batch)
+            self.conn.execute("COMMIT")
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
+
+    def _delete_window(self, lo):
+        self.conn.execute("DELETE FROM facts WHERE win=?", (lo,))
+
+
+def correlate_windows(windows, feed, alert_destination, coverage_destination, *,
+                      timeout, scratch_dir):
+    """Correlate two independently delivered fact streams over declared windows.
+
+    ``windows`` is 1-64 ordered, non-overlapping half-open ``(lo, hi)``
+    intervals.  ``feed`` yields data items (``start`` / ``finish``) and control
+    items (``watermark`` / ``gap``) as they arrive; it is consumed exactly once.
+
+    A window seals once both source watermarks reach its end.  On seal the
+    coverage destination receives one event with ``status`` ``complete`` or
+    ``gap``; only a complete window attempts timeout alerts.  At normal EOF
+    every still-open window receives one ``unsealed`` coverage event and no
+    alerts.  Coverage truth comes from the declared gaps, never from whether
+    the coverage file could be written.
+
+    Returns a list ordered by window start of
+    ``{"window_start", "coverage": Delivery, "alerts": {status: count}}``.
+    Invalid configuration or records raise :class:`WindowInputError`; the
+    offending record produces no output, iteration stops, earlier deliveries
+    stay as written, and this call's scratch state is removed either way.
+    """
+    windows = _normalize_windows(windows)
+    timeout = _normalize_timeout(timeout)
+    for lo, hi in windows:
+        if hi - lo <= timeout:
+            _window_error("each window must be wider than timeout")
+    _check_destinations(alert_destination, coverage_destination)
+    try:
+        scratch_root = os.fspath(scratch_dir)
+    except TypeError:
+        _window_error("scratch_dir must be a path")
+    if not os.path.isdir(scratch_root):
+        _window_error("scratch_dir must be an existing directory")
+    try:
+        workdir = tempfile.mkdtemp(prefix="correlate-windows-", dir=scratch_root)
+    except OSError as exc:
+        _window_error(f"cannot create scratch space: {exc}")
+
+    connection = None
+    try:
+        connection = sqlite3.connect(os.path.join(workdir, "windows.db"),
+                                     isolation_level=None)
+        for pragma in ("journal_mode=OFF", "synchronous=OFF",
+                       "temp_store=FILE", "cache_size=-4096", "mmap_size=0"):
+            connection.execute("PRAGMA " + pragma)
+        connection.execute(
+            "CREATE TABLE facts (win INTEGER NOT NULL, side INTEGER NOT NULL, "
+            "key TEXT NOT NULL, t INTEGER NOT NULL, seq INTEGER NOT NULL, "
+            "PRIMARY KEY (win, side, key, t, seq)) WITHOUT ROWID")
+        connection.execute(
+            "CREATE TABLE pending (win INTEGER NOT NULL, t INTEGER NOT NULL, "
+            "seq INTEGER NOT NULL, key TEXT NOT NULL, "
+            "PRIMARY KEY (win, t, seq)) WITHOUT ROWID")
+
+        correlation = _WindowCorrelation(
+            windows, timeout, connection, alert_destination, coverage_destination)
+        for seq, item in enumerate(feed):
+            correlation.handle(seq, item)
+            correlation.seal_ready()
+        correlation.eof()
+        return correlation.results()
+    finally:
+        if connection is not None:
+            connection.close()
+        shutil.rmtree(workdir, ignore_errors=True)
