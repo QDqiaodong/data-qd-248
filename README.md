@@ -176,6 +176,60 @@ with TemporaryDirectory() as tmp:
 
 因此**不能用告警数为零推断采集正常**：要结合覆盖事件区分 `complete`（真正没有超时）、`gap`（证据有缺口）与 `unsealed`（尚无完整性承诺）。
 
+## 分区单投与本地换目的地（PartitionRelay）
+
+生产方已给事件划好分区、且一组本地采集文件可以互相接手分区时，`PartitionRelay(destinations, capacities, eligible)` 把同一分区只交给当前负责它的一个目的地：1–8 个名称、路径互不重复的 `Destination`，`capacities` 限定每个目标最多负责的分区数（1–32），`eligible` 给出 1–32 个分区各自非空、无重复的候选目标。分区集合、目标与容量在实例期间固定，运维可用新的资格表预演和切换；构造及更新均采用入参当时的值。构造时按平局规则（分区名升序排列各自目标名，取目标名序列字典序最小）为全部分区找出完整分配；找不到完整分配抛 `NoPlacement`（`ValueError` 子类），入参不合法抛 `ValueError`，两者都不改变路由。
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from event_relay import Destination, Field, NoPlacement, PartitionRelay
+
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    sinks = {name: Destination(name, root / f"{name}.jsonl",
+                               [Field(("tag",), "tag", True)]) for name in "abcd"}
+    relay = PartitionRelay(
+        [sinks[name] for name in "abcd"],
+        {"a": 1, "b": 1, "c": 2, "d": 1},
+        {"alpha": {"a", "b"}, "beta": {"b", "c"},
+         "gamma": {"a", "c"}, "steady": {"d"}})
+
+    assert relay.emit("alpha", {"tag": "before"}).destination == "a"  # 初始 alpha→a
+
+    # 运维预演：alpha 失去 a 的资格。迁移最少的完整方案是 alpha→b、beta→c、
+    # gamma/steady 不动；预演不写文件、不占名额、不改路由，返回的映射可自由修改。
+    updated = {"alpha": {"b"}, "beta": {"b", "c"}, "gamma": {"a", "c"}, "steady": {"d"}}
+    assert relay.plan(updated) == {"alpha": "b", "beta": "c", "gamma": "c", "steady": "d"}
+    assert relay.emit("alpha", {"tag": "still-a"}).destination == "a"  # 预演后仍走旧路
+
+    # 资格收得太紧（alpha、beta 都只剩 b）时预演与切换都报 NoPlacement，路由不变。
+    try:
+        relay.begin_rebalance({"alpha": {"b"}, "beta": {"b"},
+                               "gamma": {"a", "c"}, "steady": {"d"}})
+    except NoPlacement:
+        pass
+
+    # 受理切换后立即返回目标映射；advance_rebalance 推进切换，不等待文件写入。
+    relay.begin_rebalance(updated)
+    while not relay.advance_rebalance():
+        pass   # 有待迁分区的旧写入未结束；这些分区期间拒绝新写入（handoff_busy）
+
+    # 切换完成后 alpha 由 b 负责；曾被拒绝的事件由生产方决定是否重试。
+    assert relay.emit("alpha", {"tag": "after"}).destination == "b"
+    assert [line for line in (root / "a.jsonl").read_text().splitlines()] \
+        == ['{"tag":"before"}', '{"tag":"still-a"}']
+    assert (root / "b.jsonl").read_text().splitlines() == ['{"tag":"after"}']
+```
+
+要点：
+
+- **单投与拒绝**：`emit(partition, event)` 只对当前负责该分区的目标调用一次 `deliver` 并直接返回这次的 `Delivery`；无效分区或非字典事件抛 `ValueError`，写失败如实返回、不改派别的目标。同一分区、同一文件同时最多一项写入；目标有写入占用时新请求立即返回该目标的 `Delivery`——同分区 `partition_busy`、不同分区 `sink_busy`。一处 `deliver` 阻塞不影响其他空闲目标的写入与运维操作。
+- **何时由生产方重试**：`handoff_busy`（分区等待切换，先推进或等切换完成）、`partition_busy`、`sink_busy` 都表示本次未写入，中继不保存事件，稍后以同一事件重试即可；`sink_error` 是可重试的本地 I/O 失败；`missing_field` / `invalid_value` / `empty_projection` 是事件与 `Field` 规则不符，需先修正事件或规则再重试。
+- **切换语义**：`begin_rebalance` 返回后，需要迁移的分区在到达新目标前返回旧目标的 `handoff_busy`（优先于 `partition_busy`/`sink_busy`）；已被受理的写入继续写到它拿到的旧目标，写成功或 `sink_error` 都算结束，切换不重发。等待中的分区仍占旧目标的一个名额，推进不会把任何目标挤出配置容量——满容量的相互换位在一次推进里整体完成，所有待迁分区的旧写入结束后下一次推进必定完成。已到达新目标的分区、目标不变且文件空闲的分区照常真实交付。
+- **运维接口**：`plan(eligible)` 只预演（不写文件、不占名额、不改路由）；`begin_rebalance(eligible)` 受理并立即返回同一映射，失败的开始不会留下待推进的切换；`advance_rebalance()` 在全部分区就位或没有进行中的切换时返回 `True`。切换期间再调 `plan` / `begin_rebalance` 抛 `RebalanceInProgress`（`RuntimeError` 子类）。单进程内允许多个生产线程和一个运维线程；无跨进程恢复。
+
+
 其余约束：
 
 - 输入非法或违反水位承诺抛 `WindowInputError`（`ValueError` 子类），`reason` 为 `invalid_input` / `behind_watermark` / `watermark_regression`。出错项不产生输出、停止读入，**已交付的窗保持原样**（逐字节不变）。

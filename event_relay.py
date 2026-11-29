@@ -9,7 +9,9 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import threading
 from array import array
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -96,6 +98,384 @@ class Relay:
         if not isinstance(event, dict):
             raise TypeError("event must be a dictionary")
         return tuple(destination.deliver(event) for destination in self.destinations)
+
+
+# ---------------------------------------------------------------------------
+# Partition relay: producers hand each event to the single destination
+# currently responsible for its partition; operations can rehearse and run
+# capacity-checked handoffs when local capture files take partitions over
+# from one another.
+# ---------------------------------------------------------------------------
+
+_NAME_RE = re.compile(r"^[\x21-\x7e]{1,64}\Z")
+
+
+class NoPlacement(ValueError):
+    """No complete assignment of partitions to destinations exists."""
+
+
+class RebalanceInProgress(RuntimeError):
+    """A rebalance was accepted and still has partitions in handoff."""
+
+
+def _normalize_capacities(capacities, names):
+    if not isinstance(capacities, Mapping):
+        raise ValueError("capacities must map each destination name to a limit")
+    keys = list(capacities.keys())
+    if any(not isinstance(key, str) for key in keys) or set(keys) != set(names):
+        raise ValueError("capacities must cover exactly the destination names")
+    normalized = {}
+    for name in names:
+        value = capacities[name]
+        if not isinstance(value, int) or isinstance(value, bool) \
+                or not 1 <= value <= 32:
+            raise ValueError("each capacity must be an integer from 1 to 32")
+        normalized[name] = value
+    return normalized
+
+
+def _normalize_eligible(eligible, partitions, destination_names):
+    """Validate and snapshot an eligibility mapping.
+
+    ``partitions`` is the expected partition set, or ``None`` while the
+    constructor lets the mapping itself define the 1-32 partitions.
+    """
+    if not isinstance(eligible, Mapping):
+        raise ValueError("eligible must map each partition to candidate destinations")
+    keys = list(eligible.keys())
+    if any(not isinstance(key, str) or not _NAME_RE.match(key) for key in keys):
+        raise ValueError(
+            "partition names must be 1-64 non-space visible ASCII characters")
+    if partitions is None:
+        if not 1 <= len(keys) <= 32:
+            raise ValueError("there must be 1-32 partitions")
+    elif set(keys) != partitions:
+        raise ValueError("eligible must cover exactly the relay's partitions")
+    normalized = {}
+    for key in keys:
+        options = eligible[key]
+        if isinstance(options, (str, bytes)):
+            raise ValueError("candidate destinations must be a collection of names")
+        try:
+            options = list(options)
+        except TypeError:
+            raise ValueError(
+                "candidate destinations must be a collection of names") from None
+        if not options:
+            raise ValueError("each partition needs at least one candidate destination")
+        if any(not isinstance(option, str) or option not in destination_names
+               for option in options):
+            raise ValueError("candidate destinations must be known destination names")
+        if len(set(options)) != len(options):
+            raise ValueError("candidate destinations must not contain duplicates")
+        normalized[key] = frozenset(options)
+    return normalized
+
+
+def _assign_partitions(partitions, destinations, capacities, eligible, current):
+    """Compute a complete assignment, or return ``None`` if there is none.
+
+    ``partitions`` and ``destinations`` are sorted name lists and ``current``
+    is the assignment to stay close to (``None`` for the initial assignment,
+    which is chosen by the tie-break rule alone).  Among the complete
+    assignments inside eligibility and capacity, the one migrating the fewest
+    partitions versus ``current`` wins; ties pick the lexicographically
+    smallest destination-name sequence with partitions in ascending name
+    order.  Solved as min-cost flow: migration counts are the primary cost
+    and the tie-break sequence is encoded as a base-``len(destinations)``
+    number, so the optimal assignment is unique.
+    """
+    count = len(partitions)
+    unit_base = len(destinations)
+    migration_weight = unit_base ** count      # exceeds any tie-break sum
+    rank = {name: index for index, name in enumerate(destinations)}
+    source = 0
+    sink = 1 + count + len(destinations)
+    graph = [[] for _ in range(sink + 1)]
+
+    def add_edge(node, target, cap, cost):
+        graph[node].append([target, cap, cost, len(graph[target])])
+        graph[target].append([node, 0, -cost, len(graph[node]) - 1])
+
+    used = {}
+    for index, partition in enumerate(partitions):
+        add_edge(source, 1 + index, 1, 0)
+        tie_break_unit = unit_base ** (count - 1 - index)
+        for name in sorted(eligible[partition]):
+            migration = 0 if current is not None and current[partition] == name else 1
+            add_edge(1 + index, 1 + count + rank[name], 1,
+                     migration * migration_weight + rank[name] * tie_break_unit)
+            used[(partition, name)] = (1 + index, len(graph[1 + index]) - 1)
+    for name in destinations:
+        add_edge(1 + count + rank[name], sink, capacities[name], 0)
+
+    flow = 0
+    while flow < count:
+        dist = [None] * len(graph)
+        dist[source] = 0
+        previous = [None] * len(graph)
+        for _ in range(len(graph)):
+            relaxed = False
+            for node in range(len(graph)):
+                if dist[node] is None:
+                    continue
+                for edge_index, edge in enumerate(graph[node]):
+                    if edge[1] > 0 and (dist[edge[0]] is None
+                                        or dist[edge[0]] > dist[node] + edge[2]):
+                        dist[edge[0]] = dist[node] + edge[2]
+                        previous[edge[0]] = (node, edge_index)
+                        relaxed = True
+            if not relaxed:
+                break
+        if dist[sink] is None:
+            return None
+        node = sink
+        while node != source:
+            parent, edge_index = previous[node]
+            edge = graph[parent][edge_index]
+            edge[1] -= 1
+            graph[node][edge[3]][1] += 1
+            node = parent
+        flow += 1
+
+    assignment = {}
+    for partition in partitions:
+        for name in sorted(eligible[partition]):
+            node, edge_index = used[(partition, name)]
+            if graph[node][edge_index][1] == 0:
+                assignment[partition] = name
+                break
+    return assignment
+
+
+def _find_cycle(edges):
+    """Return the partitions of one directed destination cycle, or ``None``.
+
+    ``edges`` are ``(partition, source, target)`` triples.  A cycle moves one
+    partition out of and one into each of its destinations, so firing it
+    never changes any destination's occupancy; this is what allows mutual
+    swaps at full capacity.
+    """
+    adjacency = {}
+    for partition, source, target in edges:
+        adjacency.setdefault(source, []).append((target, partition))
+    color = {}
+    path = []
+
+    def visit(node, entering):
+        path.append((node, entering))
+        color[node] = 1
+        for target, partition in adjacency.get(node, ()):
+            state = color.get(target, 0)
+            if state == 0:
+                found = visit(target, partition)
+                if found is not None:
+                    return found
+            elif state == 1:
+                cycle = [partition]
+                for earlier, via in reversed(path):
+                    if earlier == target:
+                        break
+                    cycle.append(via)
+                return cycle
+        path.pop()
+        color[node] = 2
+        return None
+
+    for start in list(adjacency):
+        if color.get(start, 0) == 0:
+            found = visit(start, None)
+            if found is not None:
+                return found
+    return None
+
+
+class PartitionRelay:
+    """Deliver each partition's events to the one destination responsible.
+
+    ``destinations`` is 1-8 :class:`Destination` objects with independent
+    names and files, exclusively written through this instance.
+    ``capacities`` maps each destination name to the number of partitions it
+    may be responsible for (1-32); ``eligible`` maps each of the 1-32
+    partition names to a nonempty, duplicate-free set of candidate
+    destination names.  Partition and destination names are 1-64 non-space
+    visible ASCII characters.  The partition set, the destinations and the
+    capacities are fixed for the instance's lifetime; operations may update
+    each partition's candidates.  Constructor and update arguments are
+    snapshotted at call time.
+
+    The constructor computes the initial complete assignment (by the
+    tie-break rule alone); it raises :class:`NoPlacement` when no complete
+    assignment exists and ``ValueError`` for invalid arguments.  Multiple
+    producer threads may call :meth:`emit` concurrently with one operations
+    thread using the other methods; there is no cross-process recovery.
+    """
+
+    def __init__(self, destinations, capacities, eligible):
+        if isinstance(destinations, (str, bytes)):
+            raise ValueError("destinations must be a collection of Destination objects")
+        try:
+            destinations = tuple(destinations)
+        except TypeError:
+            raise ValueError(
+                "destinations must be a collection of Destination objects") from None
+        if not 1 <= len(destinations) <= 8:
+            raise ValueError("there must be 1-8 destinations")
+        if any(not isinstance(destination, Destination) for destination in destinations):
+            raise ValueError("every destination must be a Destination")
+        names = [destination.name for destination in destinations]
+        if any(not isinstance(name, str) or not _NAME_RE.match(name) for name in names):
+            raise ValueError(
+                "destination names must be 1-64 non-space visible ASCII characters")
+        if len(set(names)) != len(names) \
+                or len({d.path for d in destinations}) != len(destinations):
+            raise ValueError("each destination needs an independent name and file")
+        capacities = _normalize_capacities(capacities, names)
+        eligible = _normalize_eligible(eligible, None, set(names))
+        assignment = _assign_partitions(
+            sorted(eligible), sorted(names), capacities, eligible, None)
+        if assignment is None:
+            raise NoPlacement("no complete assignment of partitions to destinations")
+        self._destinations = {d.name: d for d in destinations}
+        self._capacities = capacities
+        self._partitions = frozenset(eligible)
+        self._current = assignment
+        self._pending = {}               # partition -> target during handoff
+        self._inflight = {partition: None for partition in assignment}
+        self._busy_destinations = set()
+        self._lock = threading.Lock()
+
+    def emit(self, partition, event):
+        """Deliver ``event`` once to the destination currently responsible.
+
+        Returns that attempt's :class:`Delivery`; a write failure is reported
+        as-is and never rerouted to another destination.  At most one write
+        is in flight per partition and per destination file: while its write
+        is in flight, further emits for the same partition return
+        ``partition_busy`` and emits for another partition of the same
+        destination return ``sink_busy``.  While the partition waits to hand
+        off to a new destination, emits return ``handoff_busy`` naming the
+        old destination, taking precedence over the busy statuses.  Rejected
+        events are not stored; the producer decides whether to retry.
+        Unknown partitions and non-dict events raise ``ValueError``.
+        """
+        if not isinstance(partition, str) or partition not in self._partitions:
+            raise ValueError(f"unknown partition {partition!r}")
+        if not isinstance(event, dict):
+            raise ValueError("event must be a dictionary")
+        with self._lock:
+            if partition in self._pending:
+                return Delivery(self._current[partition], "handoff_busy")
+            if self._inflight[partition] is not None:
+                return Delivery(self._current[partition], "partition_busy")
+            name = self._current[partition]
+            if name in self._busy_destinations:
+                return Delivery(name, "sink_busy")
+            self._inflight[partition] = name
+            self._busy_destinations.add(name)
+            destination = self._destinations[name]
+        # The write itself runs outside the lock so one stuck deliver never
+        # holds back operations or writes to other idle destinations.
+        try:
+            return destination.deliver(event)
+        finally:
+            with self._lock:
+                self._inflight[partition] = None
+                self._busy_destinations.discard(name)
+
+    def plan(self, eligible):
+        """Rehearse the complete assignment for updated eligibility.
+
+        Returns a fresh mapping partition -> destination name: within
+        eligibility and capacity, the complete assignment migrating the
+        fewest partitions versus the current one; ties pick the
+        lexicographically smallest destination-name sequence with partitions
+        in ascending name order.  Pure rehearsal: nothing is written, no
+        capacity is reserved and routing is unchanged, so mutating the
+        returned mapping cannot affect the relay.  Raises
+        :class:`NoPlacement` if no complete assignment exists, ``ValueError``
+        for invalid arguments and :class:`RebalanceInProgress` while a
+        rebalance is unfinished.
+        """
+        with self._lock:
+            if self._pending:
+                raise RebalanceInProgress("a rebalance is still in progress")
+            return dict(self._complete_assignment(eligible))
+
+    def begin_rebalance(self, eligible):
+        """Accept the assignment ``plan`` would compute and start handoff.
+
+        Returns the accepted mapping immediately.  Partitions whose
+        destination changes reject new writes with ``handoff_busy`` until
+        they arrive; writes already accepted keep the destination they
+        grabbed, and whether they succeed or return ``sink_error`` they are
+        finished — the switch never replays them.  A partition cannot be
+        handed over while its old write is still open.  A failed call
+        (invalid arguments or :class:`NoPlacement`) starts nothing.
+        """
+        with self._lock:
+            if self._pending:
+                raise RebalanceInProgress("a rebalance is still in progress")
+            target = self._complete_assignment(eligible)
+            self._pending = {partition: name for partition, name in target.items()
+                             if name != self._current[partition]}
+            return dict(target)
+
+    def advance_rebalance(self):
+        """Move partitions whose old writes finished; never waits for I/O.
+
+        Returns ``True`` once every partition has arrived (or when no
+        rebalance is in progress), ``False`` while handoffs are pending.
+        Waiting partitions keep occupying a slot of their old destination
+        and moves never push a destination over its configured capacity;
+        partitions that only wait on each other move together, so
+        full-capacity mutual swaps complete in a single advance once all
+        pending old writes have ended.
+        """
+        with self._lock:
+            while self._pending:
+                if self._fire_one_cycle():
+                    continue
+                if self._fire_one_single():
+                    continue
+                break
+            return not self._pending
+
+    # -------------------------------------------------------------- internals
+    def _complete_assignment(self, eligible):
+        eligible = _normalize_eligible(eligible, self._partitions, self._destinations)
+        target = _assign_partitions(sorted(self._partitions), sorted(self._destinations),
+                                    self._capacities, eligible, self._current)
+        if target is None:
+            raise NoPlacement("no complete assignment of partitions to destinations")
+        return target
+
+    def _fire_one_cycle(self):
+        cycle = _find_cycle([
+            (partition, self._current[partition], target)
+            for partition, target in self._pending.items()
+            if self._inflight[partition] is None])
+        if cycle is None:
+            return False
+        for partition in cycle:
+            self._current[partition] = self._pending.pop(partition)
+        return True
+
+    def _fire_one_single(self):
+        occupancy = {name: 0 for name in self._destinations}
+        for name in self._current.values():
+            occupancy[name] += 1
+        for partition in sorted(self._pending):
+            if self._inflight[partition] is not None:
+                continue
+            target = self._pending[partition]
+            if occupancy[target] < self._capacities[target]:
+                occupancy[target] += 1
+                occupancy[self._current[partition]] -= 1
+                self._current[partition] = target
+                del self._pending[partition]
+                return True
+        return False
 
 
 # ---------------------------------------------------------------------------
