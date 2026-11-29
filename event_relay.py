@@ -2,6 +2,7 @@
 
 import bisect
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -1808,3 +1809,855 @@ def correlate_windows(windows, feed, alert_destination, coverage_destination, *,
         if connection is not None:
             connection.close()
         shutil.rmtree(workdir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Cold archive: erasure-coded local cold storage for one RetainedDestination
+# stream.  Every sealed batch is split into three position-ordered byte
+# chunks (s0, s1, s2); each chunk is replicated on two of the three volumes,
+# and any two volumes together hold all three chunks.  Losing any single
+# volume therefore never loses data, while each volume stores only about
+# two thirds of the batch bytes.  Integrity rests on SHA-256 hashes held in
+# the catalog: parseable JSON or matching file sizes are never evidence.
+# ---------------------------------------------------------------------------
+
+_COLD_MAX_BYTES = 256 * 1024 * 1024
+_COLD_MAX_RECORDS = 8192
+_COLD_MAX_PAGE = 64
+_COLD_MAX_LINE = 64 * 1024
+_COLD_HEADER_BUDGET = 2 * 1024
+_COLD_CATALOG_LIMIT = 16 * 1024 * 1024
+_COLD_STREAM_CHUNK = 256 * 1024
+# Volume index -> shard indices held by that volume.
+_COLD_VOLUME_SHARDS = ((0, 1), (1, 2), (0, 2))
+# Shard index -> volume indices that carry a copy of that shard.
+_COLD_SHARD_CARRIERS = ((0, 2), (0, 1), (1, 2))
+
+
+class ColdArchiveError(Exception):
+    """A controlled cold-archive failure.
+
+    ``reason`` is one of ``source_conflict``, ``source_gap``, ``degraded``,
+    ``source_ack_failed``, ``capacity_full``, ``sink_error`` or
+    ``unrecoverable``.
+    """
+
+    def __init__(self, reason, message=""):
+        super().__init__(message or reason)
+        self.reason = reason
+
+
+def _is_under(child, parent):
+    """Whether ``child`` is the same directory as ``parent`` or inside it."""
+    try:
+        child.relative_to(parent)
+    except ValueError:
+        return False
+    return True
+
+
+class ColdArchive:
+    """Three-volume erasure-coded cold archive for one retained stream.
+
+    Construction takes an exclusive catalog directory and exactly three
+    named volume directories; the four directories must not overlap.  The
+    same catalog directory, ``stream_id`` and volume names/paths reopen the
+    archive after a process exit; an offline volume may simply be missing.
+    All state on the catalog filesystem is treated as reliable; volume data
+    may be offline, truncated or replaced with same-length bad bytes.
+    """
+
+    def __init__(self, catalog_dir, volumes, *, stream_id):
+        if not isinstance(stream_id, str) or not _NAME_RE.match(stream_id):
+            raise ValueError(
+                "stream_id must be 1-64 non-space visible ASCII characters")
+        if not isinstance(volumes, Mapping) or len(volumes) != 3:
+            raise ValueError("volumes must map exactly three names to directories")
+        names = list(volumes)
+        if any(not isinstance(name, str) or not _NAME_RE.match(name)
+               for name in names):
+            raise ValueError(
+                "volume names must be 1-64 non-space visible ASCII characters")
+        normalized = {}
+        for name in names:
+            try:
+                path = Path(volumes[name])
+            except TypeError as exc:
+                raise ValueError("volume paths must be path-like") from exc
+            if not path.is_absolute():
+                raise ValueError("volume paths must be absolute")
+            normalized[name] = path
+        catalog = Path(catalog_dir)
+        if not catalog.is_absolute():
+            raise ValueError("catalog_dir must be an absolute path")
+        all_paths = [catalog] + list(normalized.values())
+        if len({str(path) for path in all_paths}) != len(all_paths):
+            raise ValueError("catalog and volume directories must not overlap")
+        for index, path in enumerate(all_paths):
+            for other in all_paths[index + 1:]:
+                if _is_under(path, other) or _is_under(other, path):
+                    raise ValueError(
+                        "catalog and volume directories must not overlap")
+        self._stream_id = stream_id
+        self._volume_names = tuple(names)
+        self._volume_paths = tuple(normalized[name] for name in names)
+        self._catalog = catalog
+        self._identity_path = catalog / "identity.json"
+        self._journal_path = catalog / "journal.jsonl"
+        identity = {
+            "stream_id": stream_id,
+            "volumes": {name: str(normalized[name]) for name in names},
+        }
+        try:
+            catalog.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ValueError(f"cannot open catalog directory: {exc}") from exc
+        if not catalog.is_dir():
+            raise ValueError("catalog_dir is not a directory")
+        present = sorted(entry.name for entry in catalog.iterdir())
+        if present and present != ["identity.json", "journal.jsonl"]:
+            raise ValueError("catalog directory holds foreign files")
+        if self._identity_path.exists():
+            try:
+                stored = json.loads(self._identity_path.read_text(encoding="ascii"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError("catalog identity is unreadable") from exc
+            if stored != identity:
+                raise ValueError(
+                    "reopen identity does not match the catalog: stream id and "
+                    "volume names and paths must be unchanged")
+            first_use = False
+        else:
+            first_use = True
+        self._batches = {}          # first_seq -> batch record
+        self._ordered = []          # batch records in sequence order
+        self._total_records = 0
+        self._total_bytes = 0
+        if self._journal_path.exists():
+            self._load_journal()
+        elif not first_use:
+            raise ValueError("catalog is missing its journal")
+        if first_use:
+            # First use requires every volume directory to exist and be empty.
+            for path in self._volume_paths:
+                if not path.is_dir():
+                    raise ValueError(
+                        "first use requires all three volume directories to exist")
+                if any(path.iterdir()):
+                    raise ValueError(
+                        "first use requires empty volume directories")
+            self._atomic_write_json(self._identity_path, identity)
+            try:
+                self._journal_path.touch()
+            except OSError as exc:
+                raise ValueError(f"cannot initialize catalog journal: {exc}") from exc
+
+    # ------------------------------------------------------------- catalog I/O
+    def _load_journal(self):
+        try:
+            raw = self._journal_path.read_bytes()
+        except OSError as exc:
+            raise ValueError(f"catalog journal is unreadable: {exc}") from exc
+        lines = raw.split(b"\n")
+        if lines and lines[-1] == b"":
+            lines.pop()
+        valid_count = len(lines)
+        for index, line in enumerate(lines):
+            try:
+                record = json.loads(line.decode("ascii"))
+                self._validate_journal_record(record)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                if index == len(lines) - 1:
+                    # A process exit mid-append can only tear the final line;
+                    # the catalog filesystem itself is otherwise reliable.
+                    valid_count = index
+                    break
+                raise ValueError("catalog journal is corrupt") from exc
+            if record["first_seq"] in self._batches:
+                raise ValueError("catalog journal contains a duplicate batch")
+            self._batches[record["first_seq"]] = record
+        if valid_count != len(lines):
+            # Drop the torn suffix so later appends cannot inherit its bytes.
+            kept = b"\n".join(lines[:valid_count])
+            if kept:
+                kept += b"\n"
+            with self._journal_path.open("wb", buffering=0) as handle:
+                handle.write(kept)
+                handle.flush()
+                os.fsync(handle.fileno())
+        self._ordered = sorted(self._batches.values(),
+                               key=lambda record: record["first_seq"])
+        self._recompute_totals()
+        previous_last = 0
+        for record in self._ordered:
+            if record["first_seq"] != previous_last + 1:
+                raise ValueError("catalog journal has a sequence gap")
+            previous_last = record["last_seq"]
+
+    @staticmethod
+    def _validate_journal_record(record):
+        if not isinstance(record, dict):
+            raise ValueError("bad journal record")
+        keys = {"first_seq", "last_seq", "line_count", "data_size",
+                "shard_size", "data_sha256", "shards"}
+        if set(record) != keys:
+            raise ValueError("bad journal record")
+        ints = ("first_seq", "last_seq", "line_count", "shard_size", "data_size")
+        for key in ints:
+            if type(record[key]) is not int or record[key] <= 0:
+                raise ValueError("bad journal record")
+        if record["last_seq"] - record["first_seq"] + 1 != record["line_count"]:
+            raise ValueError("bad journal record")
+        if not isinstance(record["data_sha256"], str) \
+                or not re.fullmatch(r"[0-9a-f]{64}", record["data_sha256"]):
+            raise ValueError("bad journal record")
+        shards = record["shards"]
+        if not isinstance(shards, list) or len(shards) != 3:
+            raise ValueError("bad journal record")
+        for shard in shards:
+            if (not isinstance(shard, dict) or set(shard) != {"size", "sha256"}
+                    or type(shard["size"]) is not int or shard["size"] < 0
+                    or not isinstance(shard["sha256"], str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", shard["sha256"])):
+                raise ValueError("bad journal record")
+        if sum(shard["size"] for shard in shards) != record["data_size"]:
+            raise ValueError("bad journal record")
+
+    def _recompute_totals(self):
+        self._total_records = sum(record["line_count"]
+                                  for record in self._ordered)
+        self._total_bytes = sum(record["data_size"]
+                                for record in self._ordered)
+
+    def _append_journal(self, record):
+        line = (json.dumps(record, allow_nan=False, separators=(",", ":"),
+                           sort_keys=True, ensure_ascii=True) + "\n").encode("ascii")
+        try:
+            current = self._journal_path.stat().st_size if \
+                self._journal_path.exists() else 0
+        except OSError as exc:
+            raise ColdArchiveError(
+                "sink_error", f"cannot inspect catalog journal: {exc}") from exc
+        if current + len(line) > _COLD_CATALOG_LIMIT:
+            raise ColdArchiveError(
+                "sink_error", "catalog size budget exhausted")
+        try:
+            with self._journal_path.open("ab", buffering=0) as handle:
+                handle.write(line)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError as exc:
+            raise ColdArchiveError(
+                "sink_error", f"cannot write catalog journal: {exc}") from exc
+
+    @staticmethod
+    def _atomic_write_json(path, document):
+        try:
+            _atomic_write_json(path, document)
+        except OSError as exc:
+            raise ColdArchiveError(
+                "sink_error", f"cannot write {path.name}: {exc}") from exc
+
+    @property
+    def sealed_sequences(self):
+        """Number of sequences already held in published batches."""
+        return self._total_records
+
+    # ------------------------------------------------------------ volume files
+    def _batch_file(self, volume_index, record):
+        return self._volume_paths[volume_index] / \
+            f"batch-{record['first_seq']:010d}.dat"
+
+    def _sweep_volume(self, volume_index):
+        """Remove temp files and batch files unknown to the catalog."""
+        directory = self._volume_paths[volume_index]
+        for entry in directory.iterdir():
+            if not entry.is_file():
+                continue
+            name = entry.name
+            known = name.startswith("batch-") and name.endswith(".dat") \
+                and any(self._batch_file(volume_index, record).name == name
+                        for record in self._ordered)
+            if known:
+                continue
+            try:
+                entry.unlink()
+            except OSError as exc:
+                raise ColdArchiveError(
+                    "sink_error", f"cannot clean volume file {entry}: {exc}") from exc
+
+    def _available_volumes(self):
+        result = []
+        for index, path in enumerate(self._volume_paths):
+            if path.is_dir():
+                result.append(index)
+        return result
+
+    def _read_volume_header(self, volume_index, record):
+        path = self._batch_file(volume_index, record)
+        try:
+            with path.open("rb", buffering=0) as handle:
+                prefix = handle.read(14)
+        except OSError as exc:
+            raise ColdArchiveError(
+                "sink_error", f"cannot read volume file {path}: {exc}") from exc
+        marker = b"COLDARCH1\n"
+        if len(prefix) != 14 or not prefix.startswith(marker):
+            raise ValueError("bad volume header")
+        header_len = int.from_bytes(prefix[len(marker):], "big")
+        if not 14 <= header_len <= _COLD_HEADER_BUDGET:
+            raise ValueError("bad volume header")
+        try:
+            with path.open("rb", buffering=0) as handle:
+                handle.seek(14)
+                raw = handle.read(header_len - 14)
+        except OSError as exc:
+            raise ColdArchiveError(
+                "sink_error", f"cannot read volume file {path}: {exc}") from exc
+        if len(raw) != header_len - 14:
+            raise ValueError("bad volume header")
+        try:
+            header = json.loads(raw.decode("ascii"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("bad volume header") from exc
+        if (not isinstance(header, dict)
+                or header.get("first_seq") != record["first_seq"]
+                or header.get("last_seq") != record["last_seq"]
+                or header.get("shard_size") != record["shard_size"]
+                or header.get("stream_id") != self._stream_id
+                or not isinstance(header.get("shards"), list)
+                or len(header["shards"]) != 3):
+            raise ValueError("bad volume header")
+        for shard in header["shards"]:
+            if (not isinstance(shard, dict)
+                    or type(shard.get("size")) is not int
+                    or not isinstance(shard.get("sha256"), str)):
+                raise ValueError("bad volume header")
+        return header, header_len
+
+    @staticmethod
+    def _encode_volume_header(header):
+        body = json.dumps(header, allow_nan=False, separators=(",", ":"),
+                          sort_keys=True, ensure_ascii=True).encode("ascii")
+        encoded = b"COLDARCH1\n" + (14 + len(body)).to_bytes(4, "big") + body
+        if len(encoded) > _COLD_HEADER_BUDGET:
+            raise ColdArchiveError(
+                "sink_error", "batch metadata exceeds its header budget")
+        return encoded
+
+    def _healthy_shard_copy(self, volume_index, shard_index, record):
+        """Return ``(offset, size, digest)`` for a verified shard copy, or None."""
+        path = self._batch_file(volume_index, record)
+        if not path.is_file():
+            return None
+        try:
+            header, header_len = self._read_volume_header(volume_index, record)
+            entry = header["shards"][shard_index]
+            expected = record["shards"][shard_index]
+            if entry["size"] != expected["size"] \
+                    or entry["sha256"] != expected["sha256"]:
+                return None
+            offset = header_len
+            for earlier in _COLD_VOLUME_SHARDS[volume_index]:
+                if earlier == shard_index:
+                    break
+                offset += header["shards"][earlier]["size"]
+            digest = hashlib.sha256()
+            remaining = expected["size"]
+            read_total = 0
+            with path.open("rb", buffering=0) as handle:
+                handle.seek(offset)
+                while remaining:
+                    chunk = handle.read(min(_COLD_STREAM_CHUNK, remaining))
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    read_total += len(chunk)
+                    remaining -= len(chunk)
+            # A truncated tail hashes fine over its bytes; the expected length
+            # is what proves the copy is complete.
+            if read_total != expected["size"]:
+                return None
+            if digest.hexdigest() != expected["sha256"]:
+                return None
+            return offset, expected["size"], expected["sha256"]
+        except Exception:
+            # Any failure to verify (including a damaged header or a read
+            # error) simply means this copy is not healthy; callers that need
+            # the bytes raise the controlled error from _read_shard.
+            return None
+
+    def _batch_protection(self, record):
+        """Every shard needs two healthy copies to survive any volume loss."""
+        for shard_index in range(3):
+            healthy = 0
+            for volume_index in _COLD_SHARD_CARRIERS[shard_index]:
+                if self._healthy_shard_copy(volume_index, shard_index, record):
+                    healthy += 1
+            if healthy < 2:
+                return False
+        return True
+
+    def _read_shard(self, shard_index, record):
+        """Stream one shard from any healthy carrier, yielding byte chunks."""
+        for volume_index in _COLD_SHARD_CARRIERS[shard_index]:
+            located = self._healthy_shard_copy(volume_index, shard_index, record)
+            if located is None:
+                continue
+            offset, size, _digest = located
+            path = self._batch_file(volume_index, record)
+            try:
+                handle = path.open("rb", buffering=0)
+            except OSError as exc:
+                raise ColdArchiveError(
+                    "sink_error", f"cannot read volume file {path}: {exc}") from exc
+            try:
+                handle.seek(offset)
+                remaining = size
+                read_total = 0
+                digest = hashlib.sha256()
+                while remaining:
+                    chunk = handle.read(min(_COLD_STREAM_CHUNK, remaining))
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    read_total += len(chunk)
+                    remaining -= len(chunk)
+                    yield chunk
+                if read_total != size:
+                    raise ColdArchiveError(
+                        "unrecoverable",
+                        f"batch starting at {record['first_seq']} is truncated")
+                if digest.hexdigest() != record["shards"][shard_index]["sha256"]:
+                    raise ColdArchiveError(
+                        "unrecoverable",
+                        f"batch starting at {record['first_seq']} failed verification")
+            finally:
+                handle.close()
+            return
+        raise ColdArchiveError(
+            "unrecoverable",
+            f"batch starting at {record['first_seq']} cannot be reconstructed")
+
+    def _reconstruct_batch(self, record):
+        """Yield the original batch byte stream from any two healthy volumes."""
+        for shard_index in range(3):
+            yield from self._read_shard(shard_index, record)
+
+    def _verified_batch_stream(self, record):
+        """Reconstruct a batch and verify its end-to-end content digest."""
+        digest = hashlib.sha256()
+        seen = 0
+        for chunk in self._reconstruct_batch(record):
+            digest.update(chunk)
+            seen += len(chunk)
+            yield chunk
+        if seen != record["data_size"] \
+                or digest.hexdigest() != record["data_sha256"]:
+            raise ColdArchiveError(
+                "unrecoverable",
+                f"batch starting at {record['first_seq']} failed verification")
+
+    def _verified_batch_lines(self, record):
+        """Yield ``(seq, raw_line)`` pairs from a reconstructed batch stream."""
+        sequence = record["first_seq"]
+        carry = b""
+        for chunk in self._verified_batch_stream(record):
+            data = carry + chunk
+            parts = data.split(b"\n")
+            carry = parts.pop()
+            for raw_line in parts:
+                yield sequence, raw_line + b"\n"
+                sequence += 1
+        if carry:
+            raise ColdArchiveError(
+                "unrecoverable",
+                f"batch starting at {record['first_seq']} ends without a "
+                "line terminator")
+        if sequence != record["last_seq"] + 1:
+            raise ColdArchiveError(
+                "unrecoverable",
+                f"batch starting at {record['first_seq']} lost a line")
+
+    # --------------------------------------------------------------- publishing
+    def _publish_batch(self, lines, first_seq, last_seq):
+        """Seal one continuous suffix as a batch across all three volumes."""
+        available = self._available_volumes()
+        if len(available) != 3:
+            raise ColdArchiveError(
+                "degraded",
+                "publishing a new batch requires all three volumes online")
+        for volume_index in available:
+            self._sweep_volume(volume_index)
+        data_size = sum(len(line) for line in lines)
+        shard_size = math.ceil(data_size / 3)
+        shard_pieces = [[], [], []]
+        shard_hashes = [hashlib.sha256() for _ in range(3)]
+        position = 0
+        for line in lines:
+            for shard_index in range(3):
+                start = max(position, shard_index * shard_size)
+                end = min(position + len(line), (shard_index + 1) * shard_size)
+                if end > start:
+                    piece = line[start - position:end - position]
+                    shard_pieces[shard_index].append(piece)
+                    shard_hashes[shard_index].update(piece)
+            position += len(line)
+        shard_digests = [digest.hexdigest() for digest in shard_hashes]
+        data_digest = hashlib.sha256()
+        for line in lines:
+            data_digest.update(line)
+        shard_lengths = [
+            sum(len(piece) for piece in shard_pieces[shard_index])
+            for shard_index in range(3)]
+        record = {
+            "first_seq": first_seq,
+            "last_seq": last_seq,
+            "line_count": last_seq - first_seq + 1,
+            "data_size": data_size,
+            "shard_size": shard_size,
+            "data_sha256": data_digest.hexdigest(),
+            "shards": [
+                {"size": shard_lengths[index], "sha256": shard_digests[index]}
+                for index in range(3)],
+        }
+        handles = []
+        temp_paths = []
+        try:
+            for volume_index in range(3):
+                directory = self._volume_paths[volume_index]
+                descriptor, temp_name = tempfile.mkstemp(
+                    prefix=f"batch-{first_seq:010d}.", suffix=".tmp",
+                    dir=str(directory))
+                temp_paths.append(Path(temp_name))
+                header = {
+                    "first_seq": first_seq,
+                    "last_seq": last_seq,
+                    "shard_size": shard_size,
+                    "stream_id": self._stream_id,
+                    "shards": record["shards"],
+                }
+                header_bytes = self._encode_volume_header(header)
+                handle = os.fdopen(descriptor, "wb", buffering=0)
+                handles.append(handle)
+                handle.write(header_bytes)
+                for shard_index in _COLD_VOLUME_SHARDS[volume_index]:
+                    for piece in shard_pieces[shard_index]:
+                        handle.write(piece)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except OSError as exc:
+            for handle in handles:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+            for path in temp_paths:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+            raise ColdArchiveError(
+                "sink_error", f"cannot write cold volume: {exc}") from exc
+        for handle in handles:
+            handle.close()
+        # Rename into place only after every volume file is complete.
+        final_paths = []
+        try:
+            for volume_index in range(3):
+                final_path = self._batch_file(volume_index, record)
+                os.replace(temp_paths[volume_index], final_path)
+                final_paths.append(final_path)
+        except OSError as exc:
+            for path in temp_paths:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+            raise ColdArchiveError(
+                "sink_error", f"cannot publish cold volume file: {exc}") from exc
+        # The catalog entry is the commit point: before it exists the batch
+        # files are orphans that the next sweep removes.
+        self._append_journal(record)
+        self._batches[record["first_seq"]] = record
+        self._ordered.append(record)
+        self._total_records += record["line_count"]
+        self._total_bytes += record["data_size"]
+        if not self._batch_protection(record):
+            raise ColdArchiveError(
+                "degraded",
+                "the freshly published batch does not verify on every volume")
+        return record
+
+    # ----------------------------------------------------------------- archive
+    def archive(self, source, reader, limit=64):
+        """Pull one page from ``source``, seal new suffixes, then acknowledge.
+
+        Returns the last acknowledged sequence, or ``None`` for an empty
+        page.  Failures are :class:`ColdArchiveError` with the documented
+        ``reason``; no failure advances the source acknowledgement.
+        """
+        if type(limit) is not int or isinstance(limit, bool) \
+                or not 1 <= limit <= _COLD_MAX_PAGE:
+            raise ValueError("limit must be an integer between 1 and 64")
+        for volume_index in self._available_volumes():
+            self._sweep_volume(volume_index)
+        try:
+            page = source.read_archive(reader, limit)
+        except OSError as exc:
+            raise ColdArchiveError(
+                "sink_error", f"cannot read from source: {exc}") from exc
+        if not page:
+            return None
+        if (not isinstance(page, list)
+                or any(not isinstance(row, tuple) or len(row) != 2
+                       for row in page)):
+            raise ColdArchiveError("sink_error", "source returned a malformed page")
+        sequences = [seq for seq, _payload in page]
+        if any(type(seq) is not int or seq <= 0 for seq in sequences):
+            raise ColdArchiveError("sink_error", "source returned bad sequences")
+        if sequences != list(range(sequences[0], sequences[0] + len(sequences))):
+            raise ColdArchiveError("source_gap", "source page is not continuous")
+        page_first, page_last = sequences[0], sequences[-1]
+        sealed_last = self._total_records
+        if page_first > sealed_last + 1:
+            raise ColdArchiveError(
+                "source_gap",
+                f"page starts at {page_first} but sealed history ends at {sealed_last}")
+
+        # Verify the overlapping prefix against already published batches; the
+        # same sequence must always carry the identical projection bytes.
+        if page_first <= sealed_last:
+            overlap_end = min(page_last, sealed_last)
+            expected = {}
+            for record in self._batches_for_range(page_first, overlap_end):
+                for seq, raw_line in self._verified_batch_lines(record):
+                    if page_first <= seq <= overlap_end:
+                        expected[seq] = raw_line
+            for seq, payload in page:
+                if seq > overlap_end:
+                    break
+                actual = self._encode_projection(payload)
+                if expected.get(seq) != actual:
+                    raise ColdArchiveError(
+                        "source_conflict",
+                        f"sequence {seq} carries a different projection than "
+                        "the sealed batch")
+
+        suffix = [(seq, payload) for seq, payload in page
+                  if seq > sealed_last]
+        if suffix:
+            if suffix[0][0] != sealed_last + 1:
+                raise ColdArchiveError(
+                    "source_gap", "new suffix does not continue sealed history")
+            new_records = self._total_records + len(suffix)
+            new_bytes = self._total_bytes
+            encoded_suffix = []
+            for _seq, payload in suffix:
+                line = self._encode_projection(payload)
+                if len(line) > _COLD_MAX_LINE:
+                    raise ColdArchiveError(
+                        "sink_error", "projection exceeds the 64 KiB line limit")
+                encoded_suffix.append(line)
+                new_bytes += len(line)
+            if new_records > _COLD_MAX_RECORDS or new_bytes > _COLD_MAX_BYTES:
+                raise ColdArchiveError(
+                    "capacity_full",
+                    "cold archive capacity is 8192 records and 256 MiB")
+            self._publish_batch(encoded_suffix, suffix[0][0], suffix[-1][0])
+
+        # Every batch touched by this page must survive losing any one volume
+        # before the source is allowed to reclaim its records.
+        involved = self._batches_for_range(page_first, page_last)
+        for record in involved:
+            if not self._batch_protection(record):
+                raise ColdArchiveError(
+                    "degraded",
+                    f"batch starting at {record['first_seq']} is not protected "
+                    "against a single volume loss")
+        try:
+            source.ack(reader, page_last)
+        except OSError as exc:
+            raise ColdArchiveError(
+                "source_ack_failed",
+                f"source rejected the acknowledgement: {exc}") from exc
+        return page_last
+
+    @staticmethod
+    def _encode_projection(payload):
+        # Canonical cold-archive wire form: sorted-key compact ASCII JSON with
+        # explicit nulls, no non-finite floats, plus one LF.  A re-pull is
+        # re-encoded the same way, so identical projections always compare
+        # equal and changed content raises source_conflict.
+        try:
+            return (json.dumps(payload, allow_nan=False, separators=(",", ":"),
+                               sort_keys=True, ensure_ascii=True)
+                    + "\n").encode("ascii")
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ColdArchiveError(
+                "sink_error", f"projection is not representable: {exc}") from exc
+
+    def _batches_for_range(self, first, last):
+        index = bisect.bisect_right(
+            self._ordered, first, key=lambda record: record["first_seq"]) - 1
+        if index < 0:
+            return []
+        result = []
+        for record in self._ordered[index:]:
+            if record["first_seq"] > last:
+                break
+            result.append(record)
+        return result
+
+    # ----------------------------------------------------------------- restore
+    def restore(self, first, last, target):
+        """Export sealed sequences ``[first, last]`` byte-for-byte to ``target``.
+
+        Returns the number of lines written.  A failure either leaves an
+        existing target untouched or removes a target that did not exist
+        before the call; no half result is ever published.
+        """
+        if type(first) is not int or type(last) is not int \
+                or isinstance(first, bool) or isinstance(last, bool) \
+                or first <= 0 or last < first:
+            raise ValueError("first and last must form a positive closed interval")
+        target_path = Path(target)
+        if not target_path.is_absolute():
+            raise ValueError("target must be an absolute path")
+        for directory in [self._catalog, *self._volume_paths]:
+            if _is_under(target_path, directory):
+                raise ValueError("target must not live inside the archive directories")
+        sealed_last = self._total_records
+        if last > sealed_last or first > sealed_last:
+            raise ValueError(
+                f"requested range exceeds sealed history (1..{sealed_last})")
+        for volume_index in self._available_volumes():
+            self._sweep_volume(volume_index)
+        parent = target_path.parent
+        if target_path.exists() and not target_path.is_file():
+            raise ColdArchiveError(
+                "sink_error",
+                f"export target {target_path} exists and is not a regular file")
+        try:
+            parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ColdArchiveError(
+                "sink_error", f"cannot prepare target directory: {exc}") from exc
+        # The target is only ever touched through the temp file plus an atomic
+        # replace, so an existing file stays byte-identical on every failure.
+        descriptor, temp_name = tempfile.mkstemp(
+            prefix=target_path.name + ".", suffix=".tmp", dir=str(parent))
+        temp_path = Path(temp_name)
+        written = 0
+        handle = os.fdopen(descriptor, "wb", buffering=0)
+        try:
+            try:
+                for record in self._batches_for_range(first, last):
+                    for sequence, raw_line in self._verified_batch_lines(record):
+                        if first <= sequence <= last:
+                            handle.write(raw_line)
+                            written += 1
+                handle.flush()
+                os.fsync(handle.fileno())
+            except OSError as exc:
+                raise ColdArchiveError(
+                    "sink_error", f"cannot write export target: {exc}") from exc
+            finally:
+                handle.close()
+            expected = last - first + 1
+            if written != expected:
+                raise ColdArchiveError(
+                    "unrecoverable",
+                    f"export produced {written} of {expected} requested lines")
+            try:
+                os.replace(temp_path, target_path)
+            except OSError as exc:
+                raise ColdArchiveError(
+                    "sink_error", f"cannot publish export target: {exc}") from exc
+        except BaseException:
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+            raise
+        return written
+
+    # ------------------------------------------------------------------ repair
+    def repair(self, volume):
+        """Rebuild every shard the named volume is responsible for, in place."""
+        if not isinstance(volume, str) or volume not in self._volume_names:
+            raise ValueError("unknown volume name")
+        volume_index = self._volume_names.index(volume)
+        directory = self._volume_paths[volume_index]
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ColdArchiveError(
+                "sink_error", f"cannot bring volume directory back: {exc}") from exc
+        if not directory.is_dir():
+            raise ColdArchiveError("sink_error", "volume path is not a directory")
+        self._sweep_volume(volume_index)
+        needed = set(_COLD_VOLUME_SHARDS[volume_index])
+        for record in self._ordered:
+            final_path = self._batch_file(volume_index, record)
+            if final_path.exists():
+                intact = all(
+                    self._healthy_shard_copy(volume_index, shard_index, record)
+                    for shard_index in needed)
+                if intact:
+                    continue
+                try:
+                    final_path.unlink()
+                except OSError as exc:
+                    raise ColdArchiveError(
+                        "sink_error",
+                        f"cannot remove damaged volume file {final_path}: {exc}") from exc
+            descriptor, temp_name = tempfile.mkstemp(
+                prefix=f"batch-{record['first_seq']:010d}.", suffix=".tmp",
+                dir=str(directory))
+            temp_path = Path(temp_name)
+            handle = os.fdopen(descriptor, "wb", buffering=0)
+            try:
+                try:
+                    header = {
+                        "first_seq": record["first_seq"],
+                        "last_seq": record["last_seq"],
+                        "shard_size": record["shard_size"],
+                        "stream_id": self._stream_id,
+                        "shards": record["shards"],
+                    }
+                    header_bytes = self._encode_volume_header(header)
+                    handle.write(header_bytes)
+                    # Stream each needed shard straight from a healthy carrier;
+                    # only one chunk is in memory at any time.
+                    for shard_index in _COLD_VOLUME_SHARDS[volume_index]:
+                        for chunk in self._read_shard(shard_index, record):
+                            handle.write(chunk)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                except OSError as exc:
+                    raise ColdArchiveError(
+                        "sink_error",
+                        f"cannot rebuild volume file {final_path}: {exc}") from exc
+                finally:
+                    handle.close()
+                try:
+                    os.replace(temp_path, final_path)
+                except OSError as exc:
+                    raise ColdArchiveError(
+                        "sink_error",
+                        f"cannot publish rebuilt volume file: {exc}") from exc
+            except BaseException:
+                try:
+                    temp_path.unlink()
+                except OSError:
+                    pass
+                raise
+            # The rebuilt file must itself verify before the repair is accepted.
+            if not all(self._healthy_shard_copy(volume_index, shard_index, record)
+                       for shard_index in needed):
+                raise ColdArchiveError(
+                    "unrecoverable",
+                    f"rebuilt volume file for the batch starting at "
+                    f"{record['first_seq']} does not verify")
+        self._sweep_volume(volume_index)

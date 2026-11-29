@@ -236,3 +236,69 @@ with TemporaryDirectory() as tmp:
 - 仅使用 `scratch_dir` 下的本次临时目录做磁盘暂存（`sqlite3`）：不把输入整体读入内存，不要求倒带，也不把告警积攒到 EOF。正常结束与输入错误都会清理本次暂存，绝不删除调用方文件；无需跨进程恢复。
 - 返回值按窗起点排列：`{"window_start", "coverage": Delivery, "alerts": {status: 次数}}`，`alerts` 只含本窗实际尝试的非零计数。
 
+## 三卷冷归档（ColdArchive）
+
+`ColdArchive(catalog_dir, volumes, *, stream_id)` 给一个 `RetainedDestination` 流接上可补卷的本地冷归档。`volumes` 是恰好三个卷名到**绝对**目录路径的映射，三个卷目录与账本目录 `catalog_dir` 互不重叠；卷名与 `stream_id` 都是 1–64 个不含空格的可见 ASCII 字符。首次使用时四个目录已存在且卷目录为空；重开必须复用同一账本目录、同一 `stream_id` 与同一组卷名/路径，否则抛 `ValueError` 且不动已有归档。卷离线时路径允许缺失，账本所在文件系统被视为可靠。
+
+每份封存批按字节位置切成三块（s0/s1/s2），每块在两个卷上各存一份并在账本中登记 SHA-256；任意两个卷合起来都含全部三块，所以**再失去任意一个卷仍能逐字节还原**，而每个卷只承担约三分之二的批字节（加不超过 2 KiB 头）。完整性只认账本里的哈希——能解析 JSON、文件大小一致都不算证据；卷被截断或换成等长坏字节时，损坏的那份副本直接判失效，从另一份健康副本读取。
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from event_relay import (ColdArchive, ColdArchiveError, Field, Relay,
+                         RetainedDestination)
+
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    retained = RetainedDestination(
+        "retained", root / "retained",
+        [Field(("n",), "n", True), Field(("p",), "p")],
+        readers=("cold",), max_bytes=64 * 1024 * 1024, preview_bytes=4096)
+    relay = Relay([retained])
+    volumes = {f"v{i}": root / f"vol{i}" for i in range(3)}
+    for path in volumes.values():
+        path.mkdir()
+    archive = ColdArchive(root / "catalog", volumes, stream_id="stream-1")
+
+    for index in range(1, 100):
+        relay.emit({"n": index, "p": "payload", "secret": "never-archived"})
+
+    # 每次拉一页（limit 1–64）、封存连续后缀、确认到本页最后一个序号。
+    while True:
+        try:
+            last = archive.archive(retained, "cold", 64)
+        except ColdArchiveError as error:
+            if error.reason == "degraded":
+                # 数据此刻仍可导出，但某个封存批已扛不住再丢一个卷：
+                # 源空间没有释放。先恢复/补齐卷，再用同一页重试即可。
+                archive.repair("v1")
+                continue
+            if error.reason == "source_ack_failed":
+                continue          # 批已发布；重试只复用数据并重新确认
+            if error.reason == "capacity_full":
+                break             # 8192 条 / 256 MiB 总量到顶，需另开流
+            raise                 # sink_error：卷或账本 I/O 故障，可原样重试
+        if last is None:
+            break
+
+    # 导出已封存闭区间，返回行数；目标经同目录临时文件原子替换落盘。
+    try:
+        rows = archive.restore(1, 99, root / "export.jsonl")
+    except ColdArchiveError as error:
+        if error.reason == "unrecoverable":
+            # 两个卷同时失效等场景：请求区间无法校验还原。
+            # 已有目标文件逐字节不变，原本不存在的目标也不会留下半份结果。
+            ...
+        else:                    # sink_error：目标目录不可写，排障后重试
+            raise
+```
+
+要点：
+
+- **`archive(source, reader, limit=64)`**：经 `source.read_archive` 拉一页，把页中新的连续后缀作为一份封存批发布，整页处理完才 `source.ack` 到最后一个序号并返回它；空页返回 `None`。重拉到已封存序号时先按哈希核对投影一致再复用旧批，投影不同报 `source_conflict`，断档报 `source_gap`，两者都不会推进确认、也不会覆盖历史已确认的冷数据。
+- **能导出 ≠ 能确认**：本页涉及的每个封存批都必须还能承受再丢任意一个卷（每块在两个卷上都有健康副本）才允许确认源；保护不足就报 `degraded` 且不确认，即使数据此刻读得出来。发布新批要求三个卷全部在线；卷不可用或写失败报 `sink_error`，新序号不会进入可导出范围。`source.ack` 抛 `OSError` 报 `source_ack_failed`，已发布批保留，重开后重拉不重复写、不重复归档。
+- **`restore(first, last, target)`**：按序导出已封存闭区间的原始投影 JSONL（键排序、分隔符 `,`/`:`、显式 null、禁非有限浮点、每行一个 LF），返回行数。超出封存范围、`target` 落在归档目录内或参数非法抛 `ValueError`；区间无法校验还原报 `unrecoverable`，目标临时写入/发布失败报 `sink_error`——两种失败下已有目标逐字节不变，不存在的目标不会出现半份文件。归档别处的故障不影响能还原的区间。
+- **`repair(volume)`**：在原路径补齐该卷应承担的块，数据只来自其余冷卷（源记录已回收也没关系），可先把坏卷换成空目录，也可直接修受损目录；它不改写其他卷、不改已封存序号与内容。凑不齐所需健康副本报 `unrecoverable`，写卷失败报 `sink_error`，排障后可重试；补齐后无需重新归档旧数据。
+- **重启语义**：账本（`identity.json` + 只追加的 `journal.jsonl`）是唯一提交点，卷文件先写临时名再改名、最后才登记账本；发布与确认之间退出，重开后已完整登记的批依旧可导出，未登记的孤儿文件在下一次操作时被清扫，账本最后一行被截断会被安全忽略。账本目录不保存任何完整投影副本，总量不超过 16 MiB；每个卷内普通文件长度之和不超过各已发布批 `ceil(2 * 批投影行字节数 / 3) + 2 KiB` 之和。导出与补卷均按块流式处理，不要求把整个归档读进内存。
+- **受控错误统一为 `ColdArchiveError`**，其 `reason` 取 `source_conflict` / `source_gap` / `degraded` / `source_ack_failed` / `capacity_full` / `sink_error` / `unrecoverable`；配置非法与重开身份不一致仍是 `ValueError`。单归档上限 8192 条、256 MiB 原始投影行，沿用源每条 64 KiB、每页最多 64 条的界限。
+
